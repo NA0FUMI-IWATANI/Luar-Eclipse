@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Eclipse</string>
+    <string name="accessibility_service_label">Eclipse — controle remoto</string>
+    <string name="accessibility_service_description">Permite ao Eclipse injetar toques e gestos enviados pelo app Luar quando você está transmitindo a tela. Só funciona durante a transmissão que você iniciar.</string>
+</resources>

@@ -1,0 +1,8 @@
+.gradle/
+.gradle-home/
+local-maven/
+build/
+*/build/
+*.apk
+*.keystore
+local.properties

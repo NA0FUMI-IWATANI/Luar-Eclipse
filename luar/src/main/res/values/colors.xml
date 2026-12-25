@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tema BESTZONE clean verde com branco (igual ao Umbra XMR) -->
+    <color name="bg">#F2F8F3</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="primary">#0E8A4A</color>
+    <color name="primary_dark">#0B6B3A</color>
+    <color name="text_dark">#0D3B24</color>
+    <color name="text_muted">#6D8073</color>
+    <color name="chip">#D9F2E2</color>
+    <color name="border">#D8E8DC</color>
+    <color name="danger">#B3261E</color>
+    <color name="ic_launcher_background">#FFFFFF</color>
+</resources>
