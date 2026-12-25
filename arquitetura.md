@@ -868,3 +868,186 @@ cabo USB > limites.
   29. Não testado em aparelho real nesta correção — o teste
   é: Tailscale ligado nos dois (mesma conta), Eclipse mostra
   o IP 🌐, digitar esse 100.x no Luar e conectar.
+
+## ICE via Tailscale — candidato da TUN (Eclipse 1.7.4 / Luar 1.8.5)
+
+- Bug dele em 24/12 22:06 (print do Eclipse v1.7.3): IP 🌐
+  Tailscale listado, sinalização pareou pelo 100.x, oferta/
+  resposta trocadas, cand env 22 rec 10 aplic 10, mas vídeo
+  0.0 Mbps — ICE nunca fechou. Nenhum `.local→IP` no Eclipse:
+  os candidatos do Luar vieram sem máscara e sem host 100.x.
+- Causa provável (verificada no bytecode do SDK 150):
+  `NetworkMonitorAutoDetect` lista redes de um cache alimentado
+  por `NetworkRequest` com `NET_CAPABILITY_INTERNET`
+  (`requestVPN` só remove `NOT_VPN`). A VPN do Tailscale sem
+  exit node não tem capability INTERNET, então a TUN ficava
+  fora da lista e nenhum candidato host 100.x era coletado nos
+  dois lados; os checks saíam de sockets Wi-Fi/5G para o 100.x
+  do parceiro e morriam (origem errada p/ a TUN). Correção:
+  field trial `getAllNetworksFromCache:false` no
+  `PeerConnectionFactory.initialize` dos dois apps — sem o
+  cache, o monitor enumera TODAS as redes via
+  `ConnectivityManager.getAllNetworks()`, incluindo a TUN.
+- Modo Tailscale limpo (sinalização por 100.64/10): sem STUN,
+  sem candidatos TCP, `networkPreference=VPN`, e filtro nos
+  dois sentidos — só anuncia/aceita candidato host 100.x (ou
+  `.local`, reescrito p/ o 100.x do parceiro). srflx atrás de
+  CGNAT e IPv6/outras interfaces só geravam pares impossíveis.
+  Na rede local, comportamento anterior intacto.
+- Diagnóstico novo nos dois apps: estado ICE persistente no
+  Eclipse e contadores `host100 env/rec` + descartados — o
+  print mostra se o candidato da TUN existe (env/rec ≥ 1) e
+  se o ICE chegou a connected/completed.
+- Versões: Eclipse 1.7.4 (versionCode 17), Luar 1.8.5
+  (versionCode 19), mesma chave (instalam por cima), minSdk
+  29. Correção pronta p/ testar, NÃO declarada corrigida:
+  Tailscale nos dois mesma conta, IP 🌐 no Luar, conferir
+  `host100 env/rec ≥ 1` e ICE connected no diagnóstico.
+  Nada publicado no GitHub (release v1.0.0 segue com
+  1.7.3/1.8.4; nova release só após teste + aprovação dele).
+
+## Tailscale: filtro sem inanição + diagnóstico que prova (Eclipse 1.7.5 / Luar 1.8.6)
+
+- Print dele 24/12 23:15 (Eclipse 1.7.4): `cand env 2 rec 0
+  aplic 0 · ICE checking · host100 env 2 rec 0 · cand
+  descartados 2`. Leitura no código: o field trial funcionou
+  no Eclipse (host100 env 2 = candidato da TUN coletado e
+  anunciado); `rec 0` = NENHUMA mensagem `ice` do Luar nesta
+  sessão (o contador sobe antes do filtro de recepção);
+  `descartados 2` eram candidatos LOCAIS do Eclipse filtrados
+  no anúncio — o rótulo único misturava anúncio x recepção.
+  Ou seja: o Luar não anunciou candidato nenhum (filtro dele
+  comeu tudo sem host100/.local coletado naquele aparelho, ou
+  aparelho ainda sem a versão nova) e o ICE ficou sem par.
+- Bytecode do SDK conferido de novo: `NetworkMonitor` é
+  singleton, mas cada factory nova registra observador nativo
+  e recebe `getActiveNetworkList()` fresco (com o field trial,
+  `ConnectivityManager.getAllNetworks()`); o callback de rede
+  continua exigindo INTERNET, então TUN que sobe DEPOIS da
+  factory não dispara re-enumeração — factory nova por
+  conexão (Luar já fazia; agora também descarta a antiga).
+- Correção anti-inanição nos dois apps: candidato fora da TUN
+  não é mais descartado, é RETIDO. Se a coleta terminar (ou
+  6s) sem nada anunciado, os retidos são anunciados mesmo
+  assim; se em 5s nenhum host100 do parceiro chegar, os
+  retidos dele são aplicados. Filtro vira preferência, nunca
+  parede — e o diagnóstico marca `⚠️ fallback` dos dois lados.
+- Diagnóstico que prova no print: versão própria + versão do
+  parceiro (hello/hello-ok levam `v`; parceiro sem versão =
+  app antigo no outro aparelho), contadores separados
+  `filtrados no anúncio` x `filtrados do parceiro`, estado da
+  coleta ICE, host100 env/rec e, no Luar, `minha TUN 100.x ✓/—`
+  (TUN detectada via NetworkInterface; `—` = Tailscale
+  desligado ou Luar excluído da VPN).
+- Versões: Eclipse 1.7.5 (versionCode 18), Luar 1.8.6
+  (versionCode 20), mesma chave, instalam por cima, minSdk 29.
+  Correção pronta p/ testar, NÃO declarada corrigida:
+  atualizar OS DOIS aparelhos, fechar e reabrir os apps,
+  conectar pelo IP 🌐; se travar, print dos dois diagnósticos
+  (versões + host100 env/rec + filtrados + fallback dizem onde
+  parou). Nada publicado no GitHub sem aprovação dele.
+
+## Tailscale: relay UDP da TUN + candidato sintético (Eclipse 1.7.6 / Luar 1.8.7)
+
+- Print dele 24/12 23:33 (Eclipse 1.7.5 + Luar 1.8.6, versões
+  novas dos dois lados ✓): `cand env 2 rec 2 aplic 2 · ICE
+  checking · host100 env 2 rec 0 · filtrados no anúncio 2 ·
+  filtrados do Luar 2 · ⚠️ fallback`. Leitura: o Eclipse
+  coleta/anuncia host100; o Luar anunciou 2 candidatos, NENHUM
+  host100 — o WebRTC no aparelho do Luar não coletou a TUN,
+  mesmo com field trial `getAllNetworksFromCache:false`,
+  factory nova por conexão, permissões idênticas
+  (ACCESS_NETWORK_STATE nos dois) e initialize idêntico.
+- Causa (bytecode SDK 150, `NetworkMonitorAutoDetect`):
+  mesmo enumerando `ConnectivityManager.getAllNetworks()`,
+  `networkToInfo()` descarta a rede se `getLinkProperties()`
+  ou interfaceName forem nulos, ou se `getNetworkState()`
+  (baseado no `getNetworkInfo()` depreciado) mapear para
+  `CONNECTION_NONE`. Para a rede VPN isso varia por
+  fabricante/versão do Android: no POCO F5 a TUN entra, no
+  aparelho do Luar não. A sinalização TCP pelo 100.x prova
+  que o Luar está dentro da VPN e a TUN roteia — quem não
+  enxerga a TUN é só a enumeração do WebRTC.
+- Correção de verdade (não outro fallback): `TunUdpRelay`
+  nos dois apps. Se a coleta terminar sem candidato host100
+  no modo Tailscale, o app sobe um socket UDP próprio preso
+  ao IP 100.x da TUN (visível via NetworkInterface) e anuncia
+  candidato host SINTÉTICO (mesmo ufrag/prioridade/mline do
+  candidato real coletado, endereço = TUN IP, porta = relay).
+  O relay faz ponte relay ⇄ socket ICE local
+  (endereço:porta do candidato coletado): checks do parceiro
+  chegam pela TUN e são entregues ao ICE com origem =
+  candidato sintético; resposta/mídia do ICE volta ao relay
+  e sai pela TUN ao parceiro (endereço aprendido do 1º
+  pacote). Para o ICE é par host↔host comum; DTLS/SRTP,
+  vídeo, som e dados passam sem saber do relay. ICE restart
+  reaponta o relay para a nova porta local. Diagnóstico:
+  `relay TUN ✓ porta X pacotes ↓n ↑n` nos dois apps.
+- Versões: Eclipse 1.7.6 (versionCode 19), Luar 1.8.7
+  (versionCode 21), mesma chave, instalam por cima, minSdk
+  29, verificados aapt2/apksigner. Correção pronta p/
+  testar, NÃO declarada corrigida: atualizar OS DOIS,
+  fechar/reabrir, conectar pelo IP 🌐; sucesso = vídeo +
+  ICE connected + `host100 rec ≥1` no Eclipse e `relay TUN
+  ✓` com pacotes subindo no Luar. Se travar, print dos dois
+  diagnósticos. Nada no GitHub sem aprovação dele.
+
+## Anúncio garantido + relay bindNetwork (2026-12-24 23:50, Eclipse 1.7.7 + Luar 1.8.8)
+
+- Print dele 23:50 (1.7.6/1.8.7): Eclipse host100 env 3, cand
+  rec 0 — NENHUMA mensagem de candidato do Luar na sessão, nem
+  o sintético do relay (na sessão anterior chegaram 2 fora da
+  TUN). Fragilidades achadas no código: anúncio dependia só do
+  fim da coleta ou de timer único de 6s; contadores subiam
+  ANTES do envio e `sendSignal`/`send` engoliam erro/socket
+  nulo em silêncio; contadores da rodada não zeravam no ICE
+  restart (`iceLocalTailscale>0` antigo bloqueava o anúncio
+  do relay na rodada nova); relay v1 preso só ao IP da TUN
+  via NetworkInterface (se a interface não aparece, nem sobe).
+- Relay v2 (`TunUdpRelay`, dois sockets): perna TUN com
+  `Network.bindSocket()` na rede VPN (TRANSPORT_VPN via
+  ConnectivityManager.getAllNetworks) + bind no IP 100.x,
+  com fallbacks bindNetwork wildcard → IP → wildcard; perna
+  local é socket comum (bindNetwork forçaria a perna local
+  para dentro do túnel e o Tailscale descartaria). ICE local
+  vê o parceiro no endereço do socket local (prflx); mídia
+  volta e sai pela TUN com origem = candidato sintético.
+  Endereço do parceiro e do socket ICE aprendidos dos
+  pacotes; sem saber o IP local do ICE (molde .local/IPv6),
+  entrega em todos os IPv4 locais na porta do ICE.
+- IP 100.x próprio por cadeia de fontes: interface tun* →
+  LinkProperties da rede VPN → endereço local do socket de
+  sinalização (sinalização pelo 100.x prova o endereço TUN).
+  Fonte vai ao diagnóstico (`TUN via interface/linkprops/
+  sinalização`, `VPN visível ✓/—`).
+- Anúncio garantido por construção (`ensureAnnounced` nos
+  dois apps, chamado no tick de diagnóstico/poll + timers
+  2s/6s + 1,2s após primeiro candidato retido): relay
+  sintético assim que há molde, sem esperar coleta complete;
+  re-anúncio a cada 8s enquanto ICE não fecha; retidos fora
+  da TUN como último recurso (6s sem nada / 12s preso).
+  Sintético vai por trickle `ice` E mensagem própria
+  `tun-candidate`; receptor deduplica pelo texto, conta por
+  tipo (host100/outros/dup), aceita tardio em qualquer
+  momento e, no Eclipse, candidato após ICE failed dispara
+  nova oferta (throttle 10s). Contadores só com envio
+  confirmado; falhas de envio no diagnóstico. Rodada ICE
+  (restart) zera contadores/dedupe/anúncio do relay.
+- Diagnóstico dos dois: versões, env por tipo
+  host100/relay/outros, rec host100/outros/dup, último
+  candidato do parceiro há Xs, falhas de envio, re-anúncios,
+  TUN via fonte, VPN visível, relay porta/modo
+  (bindNetwork+IP/bindNetwork/IP/wildcard⚠️)/pacotes ou
+  motivo de não subir.
+- Versões: Eclipse 1.7.7 (versionCode 20, 20.270.170 B,
+  SHA-256 8a9dd8bf…), Luar 1.8.8 (versionCode 22,
+  20.206.812 B, SHA-256 c06f5d72…), mesma chave BESTZONE
+  (cert 85f47b73…), instalam por cima, minSdk 29,
+  verificados aapt2/apksigner. Correção pronta p/ testar,
+  NÃO declarada corrigida. Roteiro: atualizar OS DOIS,
+  fechar/reabrir, Tailscale nos dois mesma conta, IP 🌐 no
+  Luar; sucesso = vídeo + ICE connected + host100 rec ≥1
+  no Eclipse + relay TUN ✓ modo bindNetwork… com pacotes
+  ↓/↑ no Luar. Se travar, print dos DOIS diagnósticos —
+  o do Luar é essencial desta vez. Nada no GitHub sem
+  aprovação dele (v1.0.0 segue 1.7.3/1.8.4).

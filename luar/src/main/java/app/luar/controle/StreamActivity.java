@@ -62,16 +62,22 @@ import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Luar (controle): tela de transmissão em tela cheia landscape.
@@ -92,6 +98,13 @@ public class StreamActivity extends Activity {
         PeerConnectionFactory.initialize(
                 PeerConnectionFactory.InitializationOptions
                         .builder(context.getApplicationContext())
+                        // O monitor de rede do WebRTC só lista redes com
+                        // NET_CAPABILITY_INTERNET (cache filtrado); a VPN
+                        // do Tailscale sem exit node não tem essa
+                        // capability e a TUN (100.x) ficava fora — nenhum
+                        // candidato host 100.x, ICE preso em checking.
+                        // Sem o cache, enumera TODAS as redes.
+                        .setFieldTrials("getAllNetworksFromCache:false/")
                         .createInitializationOptions());
         webRtcInitialized = true;
     }
@@ -195,6 +208,58 @@ public class StreamActivity extends Activity {
     private volatile int iceRemoteReceived;
     private volatile int iceRemoteApplied;
     private volatile int iceRewritten;
+    /** Candidatos host 100.x (TUN do Tailscale) enviados/recebidos e
+     *  descartados pelo filtro do modo Tailscale: sem candidato da
+     *  TUN o ICE não fecha de fora de casa. */
+    private volatile int iceLocalTailscale;
+    private volatile int iceRemoteTailscale;
+    /** Filtrados no ANÚNCIO (locais fora da TUN) x na RECEPÇÃO (do
+     *  Eclipse fora da TUN): rótulo único misturava os dois no print. */
+    private volatile int iceDroppedLocal;
+    private volatile int iceDroppedRemote;
+    private volatile String iceGatheringStr = "—";
+    /** Versão do Eclipse (vem no hello-ok): prova se o host está
+     *  atualizado. Vazia = Eclipse antigo, sem o campo. */
+    private volatile String peerVersion = "";
+    private volatile boolean iceFallbackLocal;
+    private volatile boolean iceFallbackRemote;
+    /** Relay UDP da TUN (candidato sintético host100) quando o WebRTC
+     *  não coleta a TUN neste aparelho — ver TunUdpRelay. Foi o caso
+     *  do teste de 24/12 23:33: Eclipse anunciou host100, o Luar só
+     *  candidatos fora da TUN e o ICE ficou em checking. */
+    private final TunUdpRelay tunRelay = new TunUdpRelay();
+    private volatile boolean iceRelayActive;
+    /** Último candidato host local coletado: molde do sintético e
+     *  endereço:porta do socket ICE real para o relay. */
+    private volatile IceCandidate lastLocalCandidate;
+    /** Retidos pelo filtro do modo Tailscale: se nenhum host100
+     *  aparecer, são anunciados/aplicados mesmo assim (fallback) —
+     *  o filtro é preferência, não parede que deixa o ICE sem
+     *  candidato nenhum (print de 24/12 23:15: rec 0 no Eclipse). */
+    private final List<IceCandidate> bufferedLocalIce = new ArrayList<>();
+    private final List<IceCandidate> bufferedRemoteIce = new ArrayList<>();
+    private volatile boolean remoteFlushScheduled;
+    /** Anúncio garantido no modo Tailscale (print de 24/12 23:50:
+     *  Eclipse rec 0 — nenhum candidato nosso chegou). O anúncio não
+     *  pode depender só do fim da coleta nem de um timer único:
+     *  ensureAnnounced() roda no tick de diagnóstico, anuncia o
+     *  relay assim que há molde, re-anuncia o sintético a cada 8s
+     *  enquanto o ICE não fecha e solta os retidos como último
+     *  recurso. Contadores só sobem com envio confirmado. */
+    private volatile int iceLocalRelay;
+    private volatile int iceReannounced;
+    private volatile int iceSendFailures;
+    private volatile int iceRemoteDup;
+    private volatile long lastRemoteCandidateMs;
+    private volatile long lastAnnounceMs;
+    private volatile long lastAnnounceAttemptMs;
+    private volatile long roundStartMs;
+    private volatile boolean bufferedFlushed;
+    private volatile String relayAnnouncedCandidate;
+    private volatile IceCandidate relayAnnouncedMolde;
+    private volatile String tunIpSource = "—";
+    private volatile String relayFailReason = "";
+    private final Set<String> seenRemoteCandidates = new HashSet<>();
     /** IP real do Eclipse (do socket de sinalização), para reescrever
      *  candidatos mascarados via mDNS ("xxxx.local"). */
     private volatile String peerIp;
@@ -1174,6 +1239,37 @@ public class StreamActivity extends Activity {
         iceRemoteReceived = 0;
         iceRemoteApplied = 0;
         iceRewritten = 0;
+        iceLocalTailscale = 0;
+        iceRemoteTailscale = 0;
+        iceDroppedLocal = 0;
+        iceDroppedRemote = 0;
+        iceGatheringStr = "—";
+        iceFallbackLocal = false;
+        iceFallbackRemote = false;
+        iceRelayActive = false;
+        tunRelay.stop();
+        lastLocalCandidate = null;
+        iceLocalRelay = 0;
+        iceReannounced = 0;
+        iceSendFailures = 0;
+        iceRemoteDup = 0;
+        lastRemoteCandidateMs = 0;
+        lastAnnounceMs = 0;
+        lastAnnounceAttemptMs = 0;
+        roundStartMs = 0;
+        bufferedFlushed = false;
+        relayAnnouncedCandidate = null;
+        relayAnnouncedMolde = null;
+        relayFailReason = "";
+        synchronized (seenRemoteCandidates) { seenRemoteCandidates.clear(); }
+        remoteFlushScheduled = false;
+        synchronized (bufferedLocalIce) { bufferedLocalIce.clear(); }
+        synchronized (bufferedRemoteIce) { bufferedRemoteIce.clear(); }
+        // Factory nova a cada conexão re-enumera as redes (a TUN do
+        // Tailscale pode ter subido depois); descartar a antiga para
+        // o monitor de rede não acumular observadores mortos.
+        try { if (factory != null) factory.dispose(); } catch (Throwable ignored) {}
+        factory = null;
         iceState = "—";
         pcState = "—";
         dcState = "—";
@@ -1383,7 +1479,12 @@ public class StreamActivity extends Activity {
                         (System.currentTimeMillis() - connectStartMs) / 1000;
                 if (elapsedSec >= 8 && diagText != null) {
                     diagText.setVisibility(View.VISIBLE);
-                    diagText.setText("Diagnóstico: pareado " + mark(paired)
+                    diagText.setText("Diagnóstico: Luar v" + ownVersion()
+                            + (peerVersion.isEmpty()
+                                    ? " · Eclipse sem versão (app antigo? "
+                                            + "atualize o Eclipse)"
+                                    : " · Eclipse v" + peerVersion)
+                            + " · pareado " + mark(paired)
                             + " · captura " + (captureAuthorized ? "autorizada ✓"
                                     : needCapture ? "aguardando aceite no Eclipse"
                                     : "—")
@@ -1397,7 +1498,81 @@ public class StreamActivity extends Activity {
                             + " aplic " + iceRemoteApplied
                             + (iceRewritten > 0
                                     ? " (.local→IP " + iceRewritten + ")" : "")
+                            + " · coleta " + iceGatheringStr
+                            + " · host100 env " + iceLocalTailscale
+                            + " rec " + iceRemoteTailscale
+                            + (iceDroppedLocal > 0
+                                    ? " · filtrados no anúncio "
+                                            + iceDroppedLocal : "")
+                            + (iceDroppedRemote > 0
+                                    ? " · filtrados do Eclipse "
+                                            + iceDroppedRemote : "")
+                            + (isTailscaleIp(host)
+                                    ? " · minha TUN "
+                                            + (ownTailscaleIp() != null
+                                                    ? ownTailscaleIp() + " ✓"
+                                                    : "— (Tailscale desligado "
+                                                            + "ou Luar excluído "
+                                                            + "da VPN?)")
+                                    : "")
+                            + (iceFallbackLocal
+                                    ? " · ⚠️ fallback: anunciei candidatos "
+                                            + "fora da TUN (WebRTC não "
+                                            + "coletou host100 aqui)"
+                                    : "")
+                            + (iceFallbackRemote
+                                    ? " · ⚠️ fallback: apliquei candidatos "
+                                            + "do Eclipse fora da TUN"
+                                    : "")
+                            + " · env por tipo host100 " + iceLocalTailscale
+                            + " (relay " + iceLocalRelay + ") outros "
+                            + Math.max(0, iceLocalSent - iceLocalTailscale)
+                            + " · rec host100 " + iceRemoteTailscale
+                            + " outros "
+                            + Math.max(0, iceRemoteReceived
+                                    - iceRemoteTailscale - iceRemoteDup)
+                            + (iceRemoteDup > 0
+                                    ? " dup " + iceRemoteDup : "")
+                            + (lastRemoteCandidateMs > 0
+                                    ? " · último cand do Eclipse há "
+                                            + ((System.currentTimeMillis()
+                                                    - lastRemoteCandidateMs)
+                                                    / 1000) + "s"
+                                    : " · nenhum cand do Eclipse ainda")
+                            + (iceSendFailures > 0
+                                    ? " · ⚠️ falhas de envio "
+                                            + iceSendFailures : "")
+                            + (iceReannounced > 0
+                                    ? " · re-anúncios " + iceReannounced
+                                    : "")
+                            + (isTailscaleIp(host)
+                                    ? " · TUN via " + tunIpSource
+                                            + " · VPN visível "
+                                            + (TunUdpRelay.findVpnNetwork(
+                                                    StreamActivity.this)
+                                                    != null
+                                                    ? "✓" : "—")
+                                    : "")
+                            + (iceRelayActive
+                                    ? " · relay TUN ✓ porta "
+                                            + tunRelay.port()
+                                            + " modo " + tunRelay.mode
+                                            + " pacotes ↓" + tunRelay.fromPeer
+                                            + " ↑" + tunRelay.fromLocal
+                                    : isTailscaleIp(host)
+                                            && !relayFailReason.isEmpty()
+                                            ? " · relay TUN — ("
+                                                    + relayFailReason + ")"
+                                            : "")
                             + " · " + elapsedSec + "s sem vídeo");
+                }
+                // Anúncio garantido: enquanto a resposta foi enviada e
+                // o ICE não fechou, garante candidato anunciado (relay
+                // sintético e/ou retidos) sem depender da coleta.
+                if (answerSent && !failed && isTailscaleIp(host)
+                        && !"connected".equals(iceState)
+                        && !"completed".equals(iceState)) {
+                    ensureAnnounced(false);
                 }
                 // ICE preso em "checking": uma nova tentativa automática
                 // (ICE restart) e, se ainda assim não fechar, erro visível
@@ -1613,6 +1788,7 @@ public class StreamActivity extends Activity {
                         socket.getInputStream(), StandardCharsets.UTF_8));
                 sendSignal(new JSONObject()
                         .put("t", "hello")
+                        .put("v", ownVersion())
                         .put("pin", pin)
                         .put("name", Build.MODEL)
                         .put("settings", settings.toJson()));
@@ -1624,6 +1800,7 @@ public class StreamActivity extends Activity {
                         JSONObject msg = new JSONObject(line);
                         switch (msg.optString("t")) {
                             case "hello-ok": {
+                                peerVersion = msg.optString("v", "");
                                 boolean reconnected = everPaired;
                                 paired = true;
                                 everPaired = true;
@@ -1799,13 +1976,12 @@ public class StreamActivity extends Activity {
                                 onOffer(msg.getString("sdp"));
                                 break;
                             case "ice":
-                                iceRemoteReceived++;
-                                onRemoteIce(new IceCandidate(
-                                        msg.getString("sdpMid"),
-                                        msg.getInt("sdpMLineIndex"),
-                                        rewriteLocalCandidate(
-                                                msg.getString("candidate"),
-                                                peerIp)));
+                            case "tun-candidate":
+                                // tun-candidate é o sintético do relay
+                                // do Eclipse por mensagem própria (além
+                                // do trickle): se um caminho falhar, o
+                                // outro entrega. Dedupe pelo texto.
+                                handleRemoteCandidate(msg);
                                 break;
                             default:
                                 break;
@@ -1834,14 +2010,24 @@ public class StreamActivity extends Activity {
         }, "luar-signaling").start();
     }
 
-    private synchronized void sendSignal(JSONObject msg) {
+    /** Envia pela sinalização; devolve false se não havia socket ou
+     *  a escrita falhou (antes era silencioso e o contador de
+     *  anúncio subia mesmo sem nada chegar ao Eclipse). */
+    private synchronized boolean sendSignal(JSONObject msg) {
         try {
-            if (out != null) {
-                out.write(msg.toString());
-                out.write("\n");
-                out.flush();
+            if (out == null) {
+                iceSendFailures++;
+                return false;
             }
-        } catch (Exception ignored) {}
+            out.write(msg.toString());
+            out.write("\n");
+            out.flush();
+            return true;
+        } catch (Exception e) {
+            iceSendFailures++;
+            Log.w(TAG, "sendSignal", e);
+            return false;
+        }
     }
 
     private boolean overlayVisible() {
@@ -2066,28 +2252,69 @@ public class StreamActivity extends Activity {
         // como reserva (candidato srflx) para redes que isolam os
         // aparelhos entre si; a coleta é trickle, então STUN lento ou
         // sem internet não trava os candidatos locais.
+        boolean viaTailscale = isTailscaleIp(host);
+        // Via Tailscale o caminho é UDP direto entre os 100.x pela
+        // TUN: sem STUN (srflx atrás de CGNAT) e sem candidatos TCP,
+        // que só geram pares impossíveis. Na rede local, como antes.
         PeerConnection.RTCConfiguration config =
-                new PeerConnection.RTCConfiguration(Arrays.asList(
-                        PeerConnection.IceServer
-                                .builder("stun:stun.l.google.com:19302")
-                                .createIceServer()));
+                new PeerConnection.RTCConfiguration(viaTailscale
+                        ? new ArrayList<>()
+                        : Arrays.asList(
+                                PeerConnection.IceServer
+                                        .builder("stun:stun.l.google.com:19302")
+                                        .createIceServer()));
         config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
         config.iceTransportsType = PeerConnection.IceTransportsType.ALL;
         config.candidateNetworkPolicy =
                 PeerConnection.CandidateNetworkPolicy.ALL;
+        if (viaTailscale) {
+            config.tcpCandidatePolicy =
+                    PeerConnection.TcpCandidatePolicy.DISABLED;
+            config.networkPreference = PeerConnection.AdapterType.VPN;
+        }
         config.enableDscp = true;
         config.audioJitterBufferFastAccelerate = true;
         config.audioJitterBufferMaxPackets = 20;
         peerConnection = factory.createPeerConnection(config, new PeerConnection.Observer() {
             @Override public void onIceCandidate(IceCandidate candidate) {
-                iceLocalSent++;
+                if (candidate.sdp != null
+                        && candidate.sdp.contains(" typ host ")) {
+                    lastLocalCandidate = candidate;
+                }
+                // Modo Tailscale: anuncia só host 100.x (ou .local, que
+                // o Eclipse reescreve para o nosso 100.x).
+                if (isTailscaleIp(host)
+                        && !isTailscaleHostCandidate(candidate.sdp)
+                        && !isLocalHostCandidate(candidate.sdp)) {
+                    iceDroppedLocal++;
+                    synchronized (bufferedLocalIce) {
+                        bufferedLocalIce.add(candidate);
+                    }
+                    // Já há molde para o relay: não espera o fim da
+                    // coleta (que pode nunca vir) para anunciar.
+                    final int generation = signalingGeneration;
+                    diagHandler.postDelayed(() -> {
+                        if (generation == signalingGeneration) {
+                            ensureAnnounced(false);
+                        }
+                    }, 1_200);
+                    return;
+                }
+                boolean sentOk = false;
                 try {
-                    sendSignal(new JSONObject()
+                    sentOk = sendSignal(new JSONObject()
                             .put("t", "ice")
                             .put("sdpMid", candidate.sdpMid)
                             .put("sdpMLineIndex", candidate.sdpMLineIndex)
                             .put("candidate", candidate.sdp));
                 } catch (Exception ignored) {}
+                if (sentOk) {
+                    if (isTailscaleHostCandidate(candidate.sdp)) {
+                        iceLocalTailscale++;
+                    }
+                    iceLocalSent++;
+                    lastAnnounceMs = System.currentTimeMillis();
+                }
             }
             @Override public void onIceConnectionChange(PeerConnection.IceConnectionState s) {
                 Log.i(TAG, "ICE: " + s);
@@ -2129,6 +2356,10 @@ public class StreamActivity extends Activity {
             @Override public void onIceConnectionReceivingChange(boolean b) {}
             @Override public void onIceGatheringChange(PeerConnection.IceGatheringState s) {
                 Log.i(TAG, "coleta ICE: " + s + " (env " + iceLocalSent + ")");
+                iceGatheringStr = s.name().toLowerCase();
+                if (s == PeerConnection.IceGatheringState.COMPLETE) {
+                    flushBufferedLocalIce();
+                }
             }
             @Override public void onIceCandidatesRemoved(IceCandidate[] c) {}
             @Override public void onAddStream(MediaStream stream) {}
@@ -2223,10 +2454,34 @@ public class StreamActivity extends Activity {
         if (peerConnection == null) return;
         if (answerSent) {
             // Nova oferta = ICE restart pedido: candidatos antigos têm
-            // outro ufrag e não servem mais.
+            // outro ufrag e não servem mais. Os contadores da rodada
+            // zeram também — antes iceLocalTailscale>0 da rodada
+            // anterior bloqueava o anúncio do relay na nova rodada e
+            // o Eclipse ficava sem candidato nenhum nosso.
             remoteDescriptionSet = false;
             synchronized (pendingIce) {
                 pendingIce.clear();
+            }
+            synchronized (bufferedLocalIce) { bufferedLocalIce.clear(); }
+            synchronized (bufferedRemoteIce) { bufferedRemoteIce.clear(); }
+            remoteFlushScheduled = false;
+            iceLocalSent = 0;
+            iceRemoteReceived = 0;
+            iceRemoteApplied = 0;
+            iceLocalTailscale = 0;
+            iceRemoteTailscale = 0;
+            iceDroppedLocal = 0;
+            iceDroppedRemote = 0;
+            iceLocalRelay = 0;
+            iceRemoteDup = 0;
+            iceFallbackLocal = false;
+            iceFallbackRemote = false;
+            bufferedFlushed = false;
+            relayAnnouncedCandidate = null;
+            relayAnnouncedMolde = null;
+            lastLocalCandidate = null;
+            synchronized (seenRemoteCandidates) {
+                seenRemoteCandidates.clear();
             }
             setStatus("Nova tentativa de conexão do vídeo…");
         }
@@ -2259,6 +2514,22 @@ public class StreamActivity extends Activity {
                                     .put("sdp", stripNack(answer.description)));
                             answerSent = true;
                             iceWaitStartMs = System.currentTimeMillis();
+                            roundStartMs = iceWaitStartMs;
+                            // Prazos do anúncio garantido (coleta que
+                            // não completa não pode travar o ICE): o
+                            // tick de diagnóstico também chama, estes
+                            // são os primeiros disparos.
+                            final int generation = signalingGeneration;
+                            diagHandler.postDelayed(() -> {
+                                if (generation == signalingGeneration) {
+                                    ensureAnnounced(false);
+                                }
+                            }, 2_000);
+                            diagHandler.postDelayed(() -> {
+                                if (generation == signalingGeneration) {
+                                    ensureAnnounced(true);
+                                }
+                            }, 6_000);
                             setStatus("Resposta enviada — conectando o vídeo…");
                         } catch (Exception e) {
                             runOnUiThread(() -> fail(
@@ -2371,6 +2642,210 @@ public class StreamActivity extends Activity {
         }
     }
 
+    private String cachedOwnVersion;
+
+    private String ownVersion() {
+        if (cachedOwnVersion != null) return cachedOwnVersion;
+        String v = "?";
+        try {
+            v = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {}
+        if (!"?".equals(v)) cachedOwnVersion = v;
+        return v;
+    }
+
+    /** IP 100.x da TUN deste aparelho, ou null. Fontes, nesta ordem:
+     *  interface tun* (NetworkInterface), LinkProperties da rede VPN
+     *  e endereço local do socket de sinalização (se a sinalização
+     *  chegou ao Eclipse pelo 100.x, nosso endereço local É o 100.x
+     *  da TUN — prova direta, mesmo se a interface estiver oculta).
+     *  IP 100.64/10 fora de TUN é CGNAT da operadora e não conta. */
+    private String ownTailscaleIp() {
+        String ip = ownTailscaleIpFromInterface();
+        if (ip != null) { tunIpSource = "interface"; return ip; }
+        ip = TunUdpRelay.vpnTunIp(this);
+        if (ip != null) { tunIpSource = "linkprops"; return ip; }
+        try {
+            Socket s = socket;
+            if (s != null && s.getLocalAddress() != null) {
+                String local = s.getLocalAddress().getHostAddress();
+                if (isTailscaleIp(local)) {
+                    tunIpSource = "sinalização";
+                    return local;
+                }
+            }
+        } catch (Throwable ignored) {}
+        tunIpSource = "—";
+        return null;
+    }
+
+    private static String ownTailscaleIpFromInterface() {
+        try {
+            Enumeration<NetworkInterface> interfaces =
+                    NetworkInterface.getNetworkInterfaces();
+            while (interfaces.hasMoreElements()) {
+                NetworkInterface ni = interfaces.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String name = ni.getName() == null
+                        ? "" : ni.getName().toLowerCase();
+                if (!name.startsWith("tun") && !name.contains("tailscale")) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address
+                            && isTailscaleIp(addr.getHostAddress())) {
+                        return addr.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /** Anúncio garantido no modo Tailscale, em tempo bounded e sem
+     *  depender do fim da coleta: (1) relay sintético assim que há
+     *  molde; (2) re-anúncio do sintético a cada 8s enquanto o ICE
+     *  não fecha (se o primeiro envio se perdeu, o próximo chega —
+     *  o Eclipse deduplica); (3) retidos fora da TUN como último
+     *  recurso. force=true solta os retidos já (fim da coleta ou
+     *  prazo de 6s sem nada anunciado). */
+    private void ensureAnnounced(boolean force) {
+        if (!isTailscaleIp(host)) return;
+        long now = System.currentTimeMillis();
+        if (iceLocalTailscale == 0) {
+            if (now - lastAnnounceAttemptMs < 1_500 && !force) return;
+            lastAnnounceAttemptMs = now;
+            if (announceTunRelayCandidate()) return;
+        } else if (relayAnnouncedCandidate != null
+                && now - lastAnnounceMs > 8_000) {
+            // Re-anuncia o sintético por mensagem própria: cobre
+            // envio perdido e candidato tardio após ICE checking.
+            IceCandidate molde = relayAnnouncedMolde;
+            if (molde != null) {
+                try {
+                    if (sendSignal(new JSONObject()
+                            .put("t", "tun-candidate")
+                            .put("sdpMid", molde.sdpMid)
+                            .put("sdpMLineIndex", molde.sdpMLineIndex)
+                            .put("candidate", relayAnnouncedCandidate))) {
+                        iceReannounced++;
+                        lastAnnounceMs = now;
+                    }
+                } catch (Exception ignored) {}
+            }
+            // ICE preso há mais de 12s mesmo com relay: cai para o
+            // estágio dos retidos (pares extras) abaixo.
+            if (roundStartMs == 0
+                    || now - roundStartMs <= 12_000) {
+                return;
+            }
+        } else {
+            return;
+        }
+        // Sem host100/relay: solta os retidos se forçado, se nada foi
+        // anunciado em 6s de rodada, ou se já passaram 12s (relay
+        // anunciado mas ICE preso: os retidos viram pares extras).
+        boolean nothingSent = iceLocalSent == 0;
+        long roundAge = roundStartMs > 0 ? now - roundStartMs : 0;
+        if (bufferedFlushed) return;
+        if (!force && !(nothingSent && roundAge > 6_000)
+                && roundAge <= 12_000) {
+            return;
+        }
+        List<IceCandidate> flush;
+        synchronized (bufferedLocalIce) {
+            if (bufferedLocalIce.isEmpty()) return;
+            flush = new ArrayList<>(bufferedLocalIce);
+            bufferedLocalIce.clear();
+        }
+        bufferedFlushed = true;
+        iceFallbackLocal = true;
+        int sent = 0;
+        for (IceCandidate c : flush) {
+            try {
+                if (sendSignal(new JSONObject()
+                        .put("t", "ice")
+                        .put("sdpMid", c.sdpMid)
+                        .put("sdpMLineIndex", c.sdpMLineIndex)
+                        .put("candidate", c.sdp))) {
+                    iceLocalSent++;
+                    sent++;
+                }
+            } catch (Exception ignored) {}
+        }
+        if (sent > 0) {
+            lastAnnounceMs = now;
+            setStatus("⚠️ Nenhum candidato host100 coletado aqui — "
+                    + "anunciei " + sent
+                    + " candidato(s) fora da TUN (fallback)…");
+        }
+    }
+
+    private void flushBufferedLocalIce() {
+        ensureAnnounced(true);
+    }
+
+    /** Candidato remoto (trickle "ice" ou sintético "tun-candidate"):
+     *  dedupe pelo texto, contadores por tipo e aplicação em qualquer
+     *  momento da sessão (antes da resposta vai para a fila). */
+    private void handleRemoteCandidate(JSONObject msg) throws Exception {
+        iceRemoteReceived++;
+        lastRemoteCandidateMs = System.currentTimeMillis();
+        String candSdp = rewriteLocalCandidate(
+                msg.getString("candidate"), peerIp);
+        synchronized (seenRemoteCandidates) {
+            if (!seenRemoteCandidates.add(candSdp)) {
+                iceRemoteDup++;
+                return;
+            }
+        }
+        // Modo Tailscale: só host 100.x fecha (.local já reescrito
+        // para o 100.x do Eclipse); o resto é par impossível, mas
+        // fica retido para o fallback da recepção.
+        if (isTailscaleIp(host)) {
+            if (isTailscaleHostCandidate(candSdp)) {
+                iceRemoteTailscale++;
+            } else {
+                iceDroppedRemote++;
+                synchronized (bufferedRemoteIce) {
+                    bufferedRemoteIce.add(new IceCandidate(
+                            msg.getString("sdpMid"),
+                            msg.getInt("sdpMLineIndex"),
+                            candSdp));
+                }
+                scheduleRemoteIceFlush();
+                return;
+            }
+        }
+        onRemoteIce(new IceCandidate(
+                msg.getString("sdpMid"),
+                msg.getInt("sdpMLineIndex"),
+                candSdp));
+    }
+
+    /** Fallback da recepção: 5s sem host100 do Eclipse, aplica os
+     *  retidos fora da TUN. */
+    private void scheduleRemoteIceFlush() {
+        if (remoteFlushScheduled) return;
+        remoteFlushScheduled = true;
+        final int generation = signalingGeneration;
+        diagHandler.postDelayed(() -> {
+            if (generation != signalingGeneration
+                    || iceRemoteTailscale > 0) return;
+            List<IceCandidate> flush;
+            synchronized (bufferedRemoteIce) {
+                if (bufferedRemoteIce.isEmpty()) return;
+                flush = new ArrayList<>(bufferedRemoteIce);
+                bufferedRemoteIce.clear();
+            }
+            iceFallbackRemote = true;
+            for (IceCandidate c : flush) onRemoteIce(c);
+        }, 5_000);
+    }
+
     /** Faixa do Tailscale: 100.64.0.0/10 (100.64.x.x a 100.127.x.x). */
     static boolean isTailscaleIp(String ip) {
         if (ip == null) return false;
@@ -2389,6 +2864,154 @@ public class StreamActivity extends Activity {
     private String connectionTypeLabel() {
         if (isTailscaleIp(host)) return "🌐 Tailscale (" + host + ")";
         return "rede local (" + host + ")";
+    }
+
+    /**
+     * Sobe o relay da TUN (bindNetwork na rede VPN + socket local) e
+     * anuncia o candidato host sintético (nosso IP 100.x + porta do
+     * relay, molde do candidato real) por DOIS caminhos: trickle
+     * "ice" e mensagem própria "tun-candidate". Devolve true só com
+     * envio confirmado; o motivo da falha fica no diagnóstico.
+     */
+    private boolean announceTunRelayCandidate() {
+        try {
+            String tunIp = ownTailscaleIp();
+            IceCandidate molde = lastLocalCandidate;
+            if (tunIp == null) {
+                relayFailReason = "sem IP 100.x (interface/linkprops/"
+                        + "sinalização) — Tailscale desligado ou Luar "
+                        + "excluído da VPN?";
+                return false;
+            }
+            if (molde == null || molde.sdp == null) {
+                relayFailReason = "aguardando candidato local de molde "
+                        + "(coleta ainda não produziu nenhum)";
+                return false;
+            }
+            String[] p = molde.sdp.split(" ");
+            if (p.length <= 7 || !"host".equals(p[7])) {
+                relayFailReason = "molde não é host";
+                return false;
+            }
+            int icePort = Integer.parseInt(p[5]);
+            List<InetSocketAddress> targets = new ArrayList<>();
+            if (isIpv4(p[4]) && !isTailscaleIp(p[4])) {
+                targets.add(new InetSocketAddress(
+                        InetAddress.getByName(p[4]), icePort));
+            } else {
+                // Molde mascarado (.local)/IPv6/100.x: o socket ICE
+                // real mora num IPv4 local nosso — entrega em todos
+                // e aprende o certo pela resposta.
+                for (String ip : ownNonTunIpv4s()) {
+                    targets.add(new InetSocketAddress(
+                            InetAddress.getByName(ip), icePort));
+                }
+            }
+            if (targets.isEmpty()) {
+                relayFailReason = "sem IPv4 local para a perna do relay";
+                return false;
+            }
+            int relayPort = tunRelay.start(this, tunIp, targets);
+            if (relayPort < 0) {
+                relayFailReason = "relay não subiu: " + tunRelay.lastError;
+                return false;
+            }
+            p[0] = "candidate:relay100";
+            p[4] = tunIp;
+            p[5] = String.valueOf(relayPort);
+            String synthetic = String.join(" ", p);
+            boolean okIce = false;
+            boolean okTun = false;
+            try {
+                okIce = sendSignal(new JSONObject()
+                        .put("t", "ice")
+                        .put("sdpMid", molde.sdpMid)
+                        .put("sdpMLineIndex", molde.sdpMLineIndex)
+                        .put("candidate", synthetic));
+                okTun = sendSignal(new JSONObject()
+                        .put("t", "tun-candidate")
+                        .put("sdpMid", molde.sdpMid)
+                        .put("sdpMLineIndex", molde.sdpMLineIndex)
+                        .put("candidate", synthetic));
+            } catch (Exception ignored) {}
+            if (!okIce && !okTun) {
+                relayFailReason = "relay no ar mas envio pela "
+                        + "sinalização falhou";
+                return false;
+            }
+            iceRelayActive = true;
+            iceLocalTailscale++;
+            iceLocalRelay++;
+            iceLocalSent++;
+            relayAnnouncedCandidate = synthetic;
+            relayAnnouncedMolde = molde;
+            relayFailReason = "";
+            lastAnnounceMs = System.currentTimeMillis();
+            setStatus("Relay TUN no ar (" + tunIp + ":" + relayPort
+                    + ", " + tunRelay.mode
+                    + ") — aguardando o Eclipse fechar o ICE…");
+            return true;
+        } catch (Throwable t) {
+            relayFailReason = "relay: " + t.getClass().getSimpleName();
+            Log.w(TAG, "relay TUN", t);
+            return false;
+        }
+    }
+
+    private static boolean isIpv4(String ip) {
+        if (ip == null) return false;
+        String[] parts = ip.split("\\.");
+        if (parts.length != 4) return false;
+        for (String part : parts) {
+            try {
+                int v = Integer.parseInt(part);
+                if (v < 0 || v > 255) return false;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Nossos IPv4 fora da TUN (Wi-Fi/celular/cabo). */
+    private static List<String> ownNonTunIpv4s() {
+        List<String> out = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> interfaces =
+                    NetworkInterface.getNetworkInterfaces();
+            while (interfaces.hasMoreElements()) {
+                NetworkInterface ni = interfaces.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String name = ni.getName() == null
+                        ? "" : ni.getName().toLowerCase();
+                if (name.startsWith("tun") || name.contains("tailscale")) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address
+                            && !isTailscaleIp(addr.getHostAddress())
+                            && !out.contains(addr.getHostAddress())) {
+                        out.add(addr.getHostAddress());
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    /** Candidato SDP é host com endereço 100.64/10 (TUN Tailscale)? */
+    private static boolean isTailscaleHostCandidate(String sdp) {
+        String[] p = sdp == null ? new String[0] : sdp.split(" ");
+        return p.length > 7 && "host".equals(p[7]) && isTailscaleIp(p[4]);
+    }
+
+    /** Candidato SDP é host mascarado via mDNS ("xxxx.local")? */
+    private static boolean isLocalHostCandidate(String sdp) {
+        String[] p = sdp == null ? new String[0] : sdp.split(" ");
+        return p.length > 7 && "host".equals(p[7])
+                && p[4].endsWith(".local");
     }
 
     private String rewriteLocalCandidate(String sdp, String ip) {
@@ -2793,6 +3416,7 @@ public class StreamActivity extends Activity {
     @Override
     protected void onDestroy() {
         running = false;
+        tunRelay.stop();
         try {
             if (multicastLock != null && multicastLock.isHeld()) {
                 multicastLock.release();

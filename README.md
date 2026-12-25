@@ -6,9 +6,10 @@ os comandos) e o **Luar** é o controle (o "Moonlight" — recebe o vídeo e
 joga). Sem PC, sem root, sem conta e sem servidor de ninguém: na mesma
 Wi-Fi funciona até sem internet, e de fora de casa funciona via Tailscale.
 
-> **Estado atual:** primeira versão pública, testada pelo autor em aparelho
-> real (POCO F5). Assinatura de teste (debug), **sem auditoria**. Android
-> 10+ (minSdk 29), aparelhos ARM (arm64-v8a e armeabi-v7a).
+> **Estado atual:** v1.0.1, testada pelo autor em aparelho real (POCO F5),
+> inclusive de fora de casa via Tailscale. Assinatura de teste (debug),
+> **sem auditoria**. Android 10+ (minSdk 29), aparelhos ARM (arm64-v8a e
+> armeabi-v7a).
 
 ## Prévia
 
