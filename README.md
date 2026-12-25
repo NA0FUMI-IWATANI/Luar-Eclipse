@@ -20,6 +20,49 @@ Wi-Fi funciona até sem internet, e de fora de casa funciona via Tailscale.
 destaque e a biblioteca de jogos no Luar. Imagem em `docs/previa.svg`
 (PNG incorporado).*
 
+## Capturas
+
+Capturas reais do autor, em aparelho de verdade, jogando de fora de casa
+via Tailscale: o jogo roda no aparelho host (via 3decker-nx) e o Luar
+recebe o vídeo e manda os comandos. O jogo que aparece é de terceiros e
+está aqui só como demonstração do streaming — o Luar + Eclipse não inclui
+jogo nenhum; cada pessoa usa os próprios jogos/dumps. As telas dos apps
+mostram no rodapé as versões da época da captura (Luar 1.8.4 / Eclipse
+1.7.3); a interface atual é a mesma, com os refinamentos descritos
+abaixo.
+
+![Gameplay via Tailscale com o menu ⋮ do Luar aberto e o overlay de estatísticas](docs/capturas/gameplay-tailscale-1.jpg)
+
+*Gameplay via Tailscale com o menu ⋮ do Luar aberto (resolução, fps, som
+e bitrate ajustáveis sem desconectar) e o overlay de estatísticas:
+ping de 108 ms, buffer de 95 ms (teto de 120 ms no modo Equilibrada) e
+latência estimada de ~156 ms naquele momento.*
+
+![Gameplay via Tailscale durante a luta, com overlay de estatísticas](docs/capturas/gameplay-tailscale-2.jpg)
+
+*Mesma sessão, outro momento: ping de 95 ms, buffer de 47 ms e latência
+estimada de ~101 ms. Os números variam com a rede — o overlay mostra
+tudo ao vivo, sem maquiagem.*
+
+![Menu principal do jogo transmitido via Tailscale, com gamepad virtual do Luar](docs/capturas/gameplay-tailscale-3.jpg)
+
+*Menu principal do jogo no host, com o gamepad virtual do Luar por cima
+(botões editáveis por perfil): ping de 79 ms, buffer de 155 ms e
+latência estimada de ~200 ms naquele instante.*
+
+<p>
+  <img src="docs/capturas/tela-luar.jpg" width="32%" alt="Tela do Luar: descoberta automática do Eclipse, conectar manual pelo IP do Tailscale e controle por cabo USB">
+  <img src="docs/capturas/tela-luar-opcoes.jpg" width="32%" alt="Tela do Luar: controle por cabo USB, controle virtual, configurações da transmissão e como funciona">
+  <img src="docs/capturas/tela-eclipse.jpg" width="32%" alt="Tela do Eclipse: atalhos de jogos, gamepad via Shizuku, controle por cabo USB e como funciona">
+</p>
+
+*À esquerda e no centro, o Luar (controle): descoberta automática do
+Eclipse na rede, conectar manual pelo IP 100.x do Tailscale para jogar
+de fora de casa, controle por cabo USB (tethering), controle virtual
+configurável e configurações da transmissão. À direita, o Eclipse
+(host): atalhos de jogos estilo Sunshine, gamepad de verdade via
+Shizuku e controle por cabo USB.*
+
 ## Recursos
 
 - **Vídeo WebRTC** (H.264 por hardware, até 60 fps), bitrate adaptativo
@@ -105,7 +148,9 @@ compileSdk 36. Com o Android SDK instalado:
 
 As dependências vêm do Google Maven e do Maven Central. Os arquivos
 binários de arte (ícones e mascote em PNG) não estão neste snapshot de
-texto; os scripts em `tools/` geram os ícones e a prévia.
+texto; os scripts em `tools/` geram os ícones e a prévia. As capturas
+reais em `docs/capturas/` são arquivos de imagem do repositório,
+enviados à parte do snapshot de texto.
 
 ## Arquitetura
 
