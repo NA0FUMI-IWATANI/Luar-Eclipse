@@ -155,12 +155,21 @@ final class TunUdpRelay {
             localSocket = new DatagramSocket(0);
             tuneBuffers(tunSocket);
             tuneBuffers(localSocket);
+            // DSCP EF (expedited forwarding) no socket do túnel:
+            // quem respeitar QoS no caminho prioriza o vídeo.
+            try { tunSocket.setTrafficClass(0xB8); }
+            catch (Exception ignored) {}
             running = true;
             int gen = ++generation;
             Thread t1 = new Thread(() -> tunLoop(gen), "tun-relay-in");
             Thread t2 = new Thread(() -> localLoop(gen), "tun-relay-out");
             t1.setDaemon(true);
             t2.setDaemon(true);
+            // A ponte está no caminho do vídeo/comandos: prioridade
+            // máxima para o repasse não esperar atrás de trabalho
+            // de fundo (cada ms aqui é input lag direto).
+            t1.setPriority(Thread.MAX_PRIORITY);
+            t2.setPriority(Thread.MAX_PRIORITY);
             t1.start();
             t2.start();
             Log.i(TAG, "relay no ar porta " + tunSocket.getLocalPort()

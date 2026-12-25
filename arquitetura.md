@@ -1051,3 +1051,51 @@ cabo USB > limites.
   ↓/↑ no Luar. Se travar, print dos DOIS diagnósticos —
   o do Luar é essencial desta vez. Nada no GitHub sem
   aprovação dele (v1.0.0 segue 1.7.3/1.8.4).
+
+## Input lag — teto do buffer de jitter (2026-12-25, Eclipse 1.7.8 / Luar 1.8.9)
+
+Pedido dele após o Tailscale fechar: refinar para menor input lag.
+Medição dele via Tailscale (POCO F5 host, Moto G100 controle): latência
+estimada ~214 ms = rede 25 + **buffer 181** + decode 7; ping 50 ms,
+jitter 40 ms, 19 fps, 5,4 Mbps (alvo 8), descartados 78, congelamentos
+19. O buffer de jitter do receptor é o maior pedaço — o estimador do
+WebRTC mira alto com jitter de 40 ms e quadros grandes a 19 fps.
+
+- **Luar**: a API Java do SDK 150 não expõe `jitterBufferTarget`
+  (conferido no classes.jar); o caminho é o field trial
+  `WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:N/` (conferido nas strings
+  do .so, com parâmetros min_ms/max_ms), que limita o atraso de
+  reprodução. É teto adaptativo: rede calma fica abaixo sozinha;
+  jitter alto corta o excesso. Nova configuração "Latência (input
+  lag)" nas configurações da transmissão: **Equilibrada** (padrão,
+  teto 120 ms) e **Mínima** (teto 60 ms, mais descartes/congelamentos
+  em rede instável). Trial é lido uma vez por processo no
+  `initialize()` — trocar o modo vale ao reabrir o Luar (avisado na
+  tela); o restante das configurações segue aplicando sem desconectar.
+  Não re-inicializamos o WebRTC no meio do processo (risco de crash
+  sem poder testar aqui). Efeito esperado: buffer ~181 → ~90–120 ms
+  (equilibrada) ou ~50–70 ms (mínima) no mesmo cenário Tailscale.
+- **Eclipse**: field trial `WebRTC-Video-Pacing/pacing_factor:4/`
+  (padrão 2,5) para esvaziar a fila do pacer mais rápido. Não usamos
+  `WebRTC-ForceSendPlayoutDelay` no host para não disputar com o teto
+  do receptor (fonte única = Luar). Encoder já é hardware, H.264
+  Constrained Baseline sem B-frames; o SDK não expõe KEY_LATENCY do
+  MediaCodec (sem trial nem injeção de MediaFormat na factory), então
+  encode fica como está — medido e mostrado no overlay.
+- **Diagnóstico**: Eclipse manda `encodeMs`/`pacerMs` no host-status;
+  overlay do Luar mostra buffer com teto/modo aplicados e linha
+  "input lag estimado" = ping + encode + fila + buffer + decode
+  (captura/render ~1 quadro fora da conta).
+- **Ponte UDP** (dois apps): threads do relay com prioridade máxima e
+  DSCP EF (0xB8) no socket do túnel.
+- Toque conferido e sem regressão: moves coalescidos a ~100/s pelo
+  canal rápido sem retransmissão, down/up pelo confiável.
+- 19 fps com 60 configurados: limitação "none" e bitrate abaixo do
+  alvo indicam fonte (tela pouco móvel/VirtualDisplay só entrega
+  quadro quando muda), não teto nosso; fps de envio já aparece no
+  diagnóstico do Eclipse para comparar.
+- Riscos: teto agressivo demais = mais quadros descartados e
+  congelamentos quando o jitter passar do teto (por isso padrão
+  equilibrada 120 ms); pacing 4 pode aumentar rajada/jitter em link
+  apertado (overlay mostra jitter/fila para comparar). Áudio (canal de
+  dados, buffer ~20–30 ms) fica menos adiantado em relação ao vídeo.

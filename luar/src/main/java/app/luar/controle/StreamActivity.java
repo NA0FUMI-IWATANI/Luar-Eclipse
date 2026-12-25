@@ -92,9 +92,34 @@ public class StreamActivity extends Activity {
     // rodar UMA vez por processo. Chamar de novo a cada tentativa de
     // conexão (nova StreamActivity no mesmo processo) pode derrubar o app.
     private static boolean webRtcInitialized;
+    /** Teto do buffer de jitter aplicado neste processo (ms) e modo
+     *  de latência escolhido; o overlay mostra os dois para o print
+     *  provar qual teto está valendo. */
+    private static int appliedBufferCapMs = -1;
+    private static int appliedLatencyMode = 0;
 
     private static synchronized void ensureWebRtcInitialized(Context context) {
         if (webRtcInitialized) return;
+        // Latência (input lag): o buffer de jitter do receptor era o
+        // maior pedaço do atraso (181 ms medidos via Tailscale, com
+        // jitter de 40 ms). A API Java não expõe jitterBufferTarget;
+        // o caminho é o field trial WebRTC-ForcePlayoutDelay, que
+        // limita o atraso de reprodução entre min_ms e max_ms. É
+        // teto, não valor fixo: com rede calma o estimador fica
+        // abaixo dele sozinho (adaptativo); com jitter alto, corta
+        // o excesso em vez de acumular atraso. Equilibrada = teto
+        // 120 ms; mínima = 60 ms (mais descartes/congelamentos em
+        // rede instável). Trial é lido uma vez por processo, então
+        // trocar o modo nas configurações vale ao reabrir o Luar.
+        int latencyMode = 0;
+        try {
+            latencyMode = Math.max(0, Math.min(1, context
+                    .getSharedPreferences(StreamSettings.PREFS,
+                            Context.MODE_PRIVATE)
+                    .getInt("set-latency", 0)));
+        } catch (Throwable ignored) {}
+        appliedLatencyMode = latencyMode;
+        appliedBufferCapMs = latencyMode == 1 ? 60 : 120;
         PeerConnectionFactory.initialize(
                 PeerConnectionFactory.InitializationOptions
                         .builder(context.getApplicationContext())
@@ -104,7 +129,13 @@ public class StreamActivity extends Activity {
                         // capability e a TUN (100.x) ficava fora — nenhum
                         // candidato host 100.x, ICE preso em checking.
                         // Sem o cache, enumera TODAS as redes.
-                        .setFieldTrials("getAllNetworksFromCache:false/")
+                        // Ordem importa: a string é parseada em pares
+                        // nome/valor separados por "/"; o
+                        // getAllNetworksFromCache é busca por substring
+                        // no monitor de rede e entra como último par.
+                        .setFieldTrials("WebRTC-ForcePlayoutDelay/"
+                                + "min_ms:0,max_ms:" + appliedBufferCapMs
+                                + "/getAllNetworksFromCache:false/")
                         .createInitializationOptions());
         webRtcInitialized = true;
     }
@@ -175,6 +206,10 @@ public class StreamActivity extends Activity {
     private volatile String hostGuardReason = "";
     private volatile String hostLimitation = "";
     private volatile double hostTargetMbps = -1;
+    /** Encode e fila de envio medidos no Eclipse (host-status):
+     *  entram na estimativa de input lag total do overlay. */
+    private volatile double hostEncodeMs = -1;
+    private volatile double hostPacerMs = -1;
     private boolean accWarningShowing;
     private final java.util.Map<Integer, Long> lastMoveMs = new java.util.HashMap<>();
     private final java.util.Map<Integer, float[]> pendingMove = new java.util.HashMap<>();
@@ -1351,6 +1386,12 @@ public class StreamActivity extends Activity {
         hostLimitation = msg.optString("limitation", "");
         if (msg.has("targetMbps")) {
             hostTargetMbps = msg.optDouble("targetMbps", -1);
+        }
+        if (msg.has("encodeMs")) {
+            hostEncodeMs = msg.optDouble("encodeMs", -1);
+        }
+        if (msg.has("pacerMs")) {
+            hostPacerMs = msg.optDouble("pacerMs", -1);
         }
     }
 
@@ -3325,13 +3366,36 @@ public class StreamActivity extends Activity {
         }
         double estimated = (rttMs != null ? rttMs / 2 : 0)
                 + Math.max(0, jitterBufferMs) + Math.max(0, decodeMs);
+        // Input lag percebido (toque → ver o resultado): RTT inteiro
+        // (toque vai, vídeo volta) + encode/fila no Eclipse +
+        // buffer + decode. Captura/render somam ~1 quadro a mais,
+        // fora da conta — é estimativa para comparar antes/depois.
+        double inputLag = (rttMs != null ? rttMs : 0)
+                + Math.max(0, hostEncodeMs) + Math.max(0, hostPacerMs)
+                + Math.max(0, jitterBufferMs) + Math.max(0, decodeMs);
         return "\n⏱️ latência estimada ~" + Math.round(estimated) + " ms"
                 + " (rede " + (rttMs != null
                         ? Math.round(rttMs / 2) + " ms" : "—")
                 + " · buffer " + (jitterBufferMs >= 0
                         ? Math.round(jitterBufferMs) + " ms" : "—")
+                + (appliedBufferCapMs > 0
+                        ? " teto " + appliedBufferCapMs + " "
+                                + (appliedLatencyMode == 1
+                                        ? "mínima" : "equilibrada")
+                        : "")
                 + " · decode " + (decodeMs >= 0
-                        ? Math.round(decodeMs) + " ms" : "—") + ")";
+                        ? Math.round(decodeMs) + " ms" : "—") + ")"
+                + "\n🎮 input lag estimado ~" + Math.round(inputLag)
+                + " ms (ping " + (rttMs != null
+                        ? Math.round(rttMs) : "—")
+                + " + encode " + (hostEncodeMs >= 0
+                        ? Math.round(hostEncodeMs) : "—")
+                + " + fila " + (hostPacerMs >= 0
+                        ? Math.round(hostPacerMs) : "—")
+                + " + buffer " + (jitterBufferMs >= 0
+                        ? Math.round(jitterBufferMs) : "—")
+                + " + decode " + (decodeMs >= 0
+                        ? Math.round(decodeMs) : "—") + ")";
     }
 
     private void globalAction(String action) {

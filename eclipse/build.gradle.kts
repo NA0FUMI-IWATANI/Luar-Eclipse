@@ -10,8 +10,8 @@ android {
         applicationId = "app.eclipse.host"
         minSdk = 29
         targetSdk = 35
-        versionCode = 20
-        versionName = "1.7.7"
+        versionCode = 21
+        versionName = "1.7.8"
 
         // WebRTC traz arm64/armeabi/x86/x86_64; APK só com ARM para enxugar.
         ndk {

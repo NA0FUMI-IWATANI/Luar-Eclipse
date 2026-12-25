@@ -6,8 +6,9 @@ os comandos) e o **Luar** é o controle (o "Moonlight" — recebe o vídeo e
 joga). Sem PC, sem root, sem conta e sem servidor de ninguém: na mesma
 Wi-Fi funciona até sem internet, e de fora de casa funciona via Tailscale.
 
-> **Estado atual:** v1.0.1, testada pelo autor em aparelho real (POCO F5),
-> inclusive de fora de casa via Tailscale. Assinatura de teste (debug),
+> **Estado atual:** v1.0.2, testada pelo autor em aparelho real (POCO F5
+> e Moto G100), inclusive de fora de casa via Tailscale, com o
+> refinamento de input lag desta versão. Assinatura de teste (debug),
 > **sem auditoria**. Android 10+ (minSdk 29), aparelhos ARM (arm64-v8a e
 > armeabi-v7a).
 
@@ -42,8 +43,16 @@ destaque e a biblioteca de jogos no Luar. Imagem em `docs/previa.svg`
   um controle Bluetooth para o host) e modo **Shizuku** (o Eclipse injeta
   eventos de gamepad de verdade via shell/ADB, sem root). Sem nenhum dos
   dois, os botões viram toques sobre os botões do jogo (modo toque).
-- **Overlay de estatísticas** (fps, Mbps, latência estimada) com canto,
-  tamanho e opacidade à escolha; diagnósticos visíveis nos dois apps.
+- **Input lag refinado (v1.0.2)**: teto adaptativo do buffer de vídeo no
+  Luar — modo **Equilibrada** (padrão, teto de 120 ms) ou **Mínima**
+  (teto de 60 ms) nas configurações da transmissão; trocar o modo vale
+  ao reabrir o Luar. Fila de envio do host mais rápida e ponte UDP com
+  prioridade. Nos testes do autor: rede local com buffer de 24 ms e
+  latência estimada de ~37 ms; via Tailscale, com um aparelho no Wi-Fi
+  e o outro no 5G, ping de 63 ms e jitter de 16 ms.
+- **Overlay de estatísticas** (fps, Mbps, buffer, input lag estimado)
+  com canto, tamanho e opacidade à escolha; diagnósticos visíveis nos
+  dois apps.
 - **Tema gamer** escuro com neon verde BESTZONE (padrão), tema claro
   verde com branco e seguir o sistema.
 
@@ -78,7 +87,9 @@ destaque e a biblioteca de jogos no Luar. Imagem em `docs/previa.svg`
   Bluetooth HID (perto, ~10 m) ou Shizuku (reativar após reiniciar).
 - Um cliente por vez; apps protegidos (banco/DRM) podem aparecer pretos;
   alguns apps bloqueiam a captura do próprio som.
-- Latência realista em Wi-Fi 5 GHz: dezenas de ms; depende da rede.
+- Latência realista em Wi-Fi 5 GHz: dezenas de ms; depende da rede. O
+  modo de latência Mínima pode descartar mais quadros/congelar mais em
+  rede instável — por isso o padrão é o Equilibrada.
 - APKs com **assinatura de teste**, sem auditoria de segurança. O PIN
   desligado deixa qualquer aparelho da rede conectar — use só em rede
   de confiança.

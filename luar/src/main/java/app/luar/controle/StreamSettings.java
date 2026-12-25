@@ -29,6 +29,12 @@ final class StreamSettings {
     int quality = 1600;       // 960 | 1600 | 2400 (lado maior)
     int fps = 60;             // 30 | 60
     int bitrateMode = 0;      // 0 auto | 1 baixo | 2 médio | 3 alto | 4 máximo (15 Mbps)
+    // Latência (input lag): teto do buffer de jitter do receptor.
+    // 0 equilibrada (~120 ms) | 1 mínima (~60 ms). O teto é um
+    // field trial do WebRTC, lido na inicialização do processo:
+    // trocar vale ao reabrir o Luar (o resto das configurações
+    // continua aplicando na hora, sem desconectar).
+    int latencyMode = 0;
     boolean audioOn = true;
     int audioVolume = 100;    // 0..100
     // Overlay de estatísticas
@@ -53,6 +59,7 @@ final class StreamSettings {
         s.quality = p.getInt("set-quality", 1600);
         s.fps = p.getInt("set-fps", 60);
         s.bitrateMode = Math.max(0, Math.min(4, p.getInt("set-bitrate", 0)));
+        s.latencyMode = Math.max(0, Math.min(1, p.getInt("set-latency", 0)));
         s.audioOn = p.getBoolean("set-audio", true);
         s.audioVolume = p.getInt("set-audio-volume", 100);
         s.statsOverlay = p.getBoolean("set-stats-overlay", false);
@@ -70,6 +77,7 @@ final class StreamSettings {
                 .putInt("set-quality", quality)
                 .putInt("set-fps", fps)
                 .putInt("set-bitrate", bitrateMode)
+                .putInt("set-latency", latencyMode)
                 .putBoolean("set-audio", audioOn)
                 .putInt("set-audio-volume", audioVolume)
                 .putBoolean("set-stats-overlay", statsOverlay)
@@ -170,6 +178,25 @@ final class StreamSettings {
                                 + "latência em Wi-Fi fraco)"},
                 new int[]{0, 1, 2, 3, 4}, s.bitrateMode,
                 v -> { s.bitrateMode = v; changed(activity, s, listener); }));
+
+        box.addView(section(activity, "Latência (input lag)"));
+        box.addView(radioGroup(activity,
+                new String[]{
+                        "Equilibrada — buffer de vídeo até ~120 ms "
+                                + "(padrão; menos congelamentos)",
+                        "Mínima — buffer até ~60 ms (resposta mais "
+                                + "rápida; em rede instável pode "
+                                + "congelar/descartar mais quadros)"},
+                new int[]{0, 1}, s.latencyMode,
+                v -> { s.latencyMode = v; changed(activity, s, listener); }));
+        TextView latencyNote = Ui.text(activity,
+                "O buffer é o maior pedaço do atraso do vídeo em "
+                        + "relação ao toque. O teto novo vale ao "
+                        + "reabrir o Luar; as outras configurações "
+                        + "aplicam na hora, sem desconectar.",
+                13, Ui.MUTED, false);
+        latencyNote.setPadding(0, Ui.dp(activity, 4), 0, Ui.dp(activity, 4));
+        box.addView(latencyNote);
 
         box.addView(section(activity, "Som do Eclipse"));
         Switch audioSwitch = new Switch(activity);

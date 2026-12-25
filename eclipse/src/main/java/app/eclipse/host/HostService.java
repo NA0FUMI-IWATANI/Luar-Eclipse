@@ -314,6 +314,10 @@ public class HostService extends Service {
     private volatile String guardReason = "";
     private volatile String limitationReason = "none";
     private volatile String pacerInfo = "";
+    /** Últimas medições de encode/fila (ms), para o Luar estimar o
+     *  input lag total no overlay. -1 = ainda sem medição. */
+    private volatile double lastEncodeMs = -1;
+    private volatile double lastPacerMs = -1;
     private int[] lastAppliedProfile;
 
     private EglBase eglBase;
@@ -756,8 +760,20 @@ public class HostService extends Service {
                                 // fora e nenhum candidato host 100.x era
                                 // coletado — sinalização ok, ICE preso.
                                 // Sem o cache, ele enumera TODAS as redes.
+                                // Latência: pacing_factor 4 (padrão 2,5)
+                                // esvazia a fila do pacer mais rápido —
+                                // o quadro sai em rajada curta em vez de
+                                // pingar na rede, cortando a espera na
+                                // fila de envio. O teto do buffer de
+                                // jitter fica no Luar (receptor), via
+                                // WebRTC-ForcePlayoutDelay.
+                                // Ordem importa: pares nome/valor por
+                                // "/"; getAllNetworksFromCache é busca
+                                // por substring e entra como último par.
                                 .setFieldTrials(
-                                        "getAllNetworksFromCache:false/")
+                                        "WebRTC-Video-Pacing/"
+                                                + "pacing_factor:4/"
+                                                + "getAllNetworksFromCache:false/")
                                 .createInitializationOptions());
                 webRtcInitialized = true;
             }
@@ -2052,6 +2068,8 @@ public class HostService extends Service {
         lastEncodeTime = encodeTime;
         lastFramesEncoded = frames;
         if (pacerMs < 0 && encodeMs < 0) return;
+        if (encodeMs >= 0) lastEncodeMs = encodeMs;
+        if (pacerMs >= 0) lastPacerMs = pacerMs;
         int[] profile = bitrateProfile();
         pacerInfo = "fila envio " + (pacerMs >= 0
                 ? Math.round(pacerMs) + " ms" : "—")
@@ -2280,6 +2298,8 @@ public class HostService extends Service {
                 .put("guardReason", guardReason)
                 .put("limitation", limitationReason)
                 .put("targetMbps", bitrateProfile()[2] / 1_000_000.0)
+                .put("encodeMs", lastEncodeMs)
+                .put("pacerMs", lastPacerMs)
                 .put("capture", captureInfo);
     }
 
